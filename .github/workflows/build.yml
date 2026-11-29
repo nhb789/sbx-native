@@ -4,17 +4,19 @@ on:
   push:
     branches: [ main ]
     paths:
-      - 'java/pox.yml'
+      - 'java/pom.xml'
       - 'java/src/main/java/dev/sbxnative/App.java'
+      - '.github/workflows/build.yml'
   workflow_dispatch:
 
 permissions:
-  contents: write 
+  contents: write
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    
+    timeout-minutes: 20
+
     steps:
     - uses: actions/checkout@v6
 
@@ -23,13 +25,62 @@ jobs:
       with:
         java-version: '17'
         distribution: 'temurin'
+        overwrite-settings: false
+
+    # Maven Central 对 GitHub Runner 的出口 IP 经常返回 429，
+    # 换阿里云镜像 + 本地仓库缓存，避免每次重新下载插件被限流
+    - name: Configure Maven mirror
+      run: |
+        mkdir -p ~/.m2
+        cat > ~/.m2/settings.xml <<'XML'
+        <?xml version="1.0" encoding="UTF-8"?>
+        <settings xmlns="http://maven.apache.org/SETTINGS/1.0.0"
+                  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                  xsi:schemaLocation="http://maven.apache.org/SETTINGS/1.0.0 https://maven.apache.org/xsd/settings-1.0.0.xsd">
+          <mirrors>
+            <mirror>
+              <id>aliyun-public</id>
+              <name>Aliyun Public</name>
+              <url>https://maven.aliyun.com/repository/public</url>
+              <mirrorOf>central</mirrorOf>
+            </mirror>
+          </mirrors>
+        </settings>
+        XML
+        echo "--- settings.xml ---"
+        cat ~/.m2/settings.xml
+
+    - name: Cache Maven repository
+      uses: actions/cache@v4
+      with:
+        path: ~/.m2/repository
+        key: ${{ runner.os }}-m2-${{ hashFiles('java/pom.xml') }}
+        restore-keys: |
+          ${{ runner.os }}-m2-
 
     - name: Build with Maven
       run: |
         cd java
-        mvn clean package
-        
-        # 重命名主JAR文件
+        ok=0
+        for i in 1 2 3; do
+          echo "===== Maven 第 $i 次尝试 ====="
+          if mvn -B -ntp \
+               -Daether.connector.http.retryHandler.count=3 \
+               -Dmaven.wagon.http.retryHandler.count=3 \
+               clean package; then
+            ok=1
+            break
+          fi
+          echo "::warning::Maven 第 $i 次失败，15 秒后重试"
+          sleep 15
+        done
+        if [ "$ok" != "1" ]; then
+          echo "::error::Maven 连续 3 次构建失败"
+          exit 1
+        fi
+
+        # 重命名主 JAR
+        ls -la target/*.jar
         mv target/server-1.0.jar server.jar
         ls -la server.jar
 
